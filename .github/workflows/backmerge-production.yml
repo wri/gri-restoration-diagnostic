@@ -1,0 +1,169 @@
+# =============================================================================
+# Back-merge production into qa
+#
+# `production` is only ever updated by squash-merging a `qa` -> `production`
+# PR. A squash merge rewrites the commits, so the resulting `production`
+# commit is never an ancestor of `qa`. Left alone, the two branches drift
+# apart and the *next* `qa` -> `production` PR conflicts on every file that
+# both sides touched (package.json, package-lock.json, workflows, ...).
+#
+# This workflow closes that loop: whenever `production` moves, it merges
+# `production` back into `qa` and opens a PR. Keeping the back-merge small
+# and immediate is what keeps future `qa` -> `production` PRs mergeable.
+#
+# If the back-merge conflicts, it opens an issue instead of failing silently,
+# because a conflicted back-merge needs a human decision about which side wins.
+# =============================================================================
+
+name: Back-merge production into qa
+
+on:
+  push:
+    branches:
+      - production
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+# Serialize runs: two production pushes in quick succession must not race on
+# the same back-merge branch. Unlike the PR-Agent workflow we do NOT cancel
+# in progress -- a cancelled run could leave the branch half-updated.
+concurrency:
+  group: backmerge-production-into-qa
+  cancel-in-progress: false
+
+env:
+  BACKMERGE_BRANCH: backmerge/production-into-qa
+
+jobs:
+  backmerge:
+    name: Merge production into qa
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout qa
+        uses: actions/checkout@v6
+        with:
+          # Full history is required: the merge-base check and the merge
+          # itself both need the real commit graph, not a shallow clone.
+          fetch-depth: 0
+          ref: qa
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Check whether a back-merge is needed
+        id: check
+        run: |
+          git fetch --no-tags origin production qa
+          if git merge-base --is-ancestor origin/production origin/qa; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "production is already contained in qa; nothing to back-merge."
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "production has commits qa is missing; back-merge required."
+          fi
+
+      - name: Merge production into qa
+        id: merge
+        if: steps.check.outputs.needed == 'true'
+        run: |
+          git checkout -B "$BACKMERGE_BRANCH" origin/qa
+          if git merge --no-ff --no-edit origin/production; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            echo "Back-merge applied cleanly."
+          else
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            git merge --abort
+            echo "Back-merge conflicts; a human needs to resolve it."
+          fi
+
+      - name: Push back-merge branch
+        if: steps.merge.outputs.conflict == 'false'
+        run: |
+          # Force-push: this is a bot-owned scratch branch, and a previous
+          # run may have left a stale version of it behind.
+          git push --force origin "$BACKMERGE_BRANCH"
+
+      - name: Open or update back-merge PR
+        if: steps.merge.outputs.conflict == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          existing=$(gh pr list \
+            --head "$BACKMERGE_BRANCH" \
+            --base qa \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [ -n "$existing" ]; then
+            echo "Back-merge PR #$existing already open; the push updated it."
+            exit 0
+          fi
+
+          gh pr create \
+            --head "$BACKMERGE_BRANCH" \
+            --base qa \
+            --title "chore: back-merge production into qa" \
+            --body "$(cat <<'EOF'
+          Automated back-merge of `production` into `qa`.
+
+          `production` is updated by squash-merging `qa` -> `production`, which
+          rewrites commit SHAs. Without this back-merge, `production` stops
+          being an ancestor of `qa` and the next `qa` -> `production` PR
+          conflicts on every file both branches touched.
+
+          This PR contains no new work -- it only re-joins the histories. It
+          should be merged as soon as it is green.
+          EOF
+          )"
+
+      - name: Report unresolvable conflict
+        if: steps.merge.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="Back-merge of production into qa conflicts"
+
+          existing=$(gh issue list \
+            --state open \
+            --search "$title in:title" \
+            --json number \
+            --jq '.[0].number // empty')
+
+          body="$(cat <<EOF
+          The automated back-merge of \`production\` into \`qa\` hit conflicts and
+          was aborted, so \`qa\` is now missing commits from \`production\`.
+
+          Until this is resolved, the next \`qa\` -> \`production\` PR will show as
+          conflicting.
+
+          Resolve locally:
+
+          \`\`\`bash
+          git fetch origin
+          git checkout -B backmerge/production-into-qa origin/qa
+          git merge --no-ff origin/production
+          # resolve conflicts, then:
+          git push origin backmerge/production-into-qa
+          \`\`\`
+
+          Then open a PR from \`backmerge/production-into-qa\` into \`qa\`.
+
+          Triggered by ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+          EOF
+          )"
+
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
+
+          exit 1
